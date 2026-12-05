@@ -18,6 +18,8 @@ The so-called infrastructure-generated encryption exists because AltasCI has man
 
 ## ToolKit
 
+Desktop cryptography toolkit for Linux and Windows: [build and usage](./toolkit/README.md).
+
 FileSystem symmetric encryption tool: [VeraCrypt](https://github.com/veracrypt/veracrypt)
 
 SingleFile symmetric encryption tool: [Age](https://github.com/FiloSottile/age)
