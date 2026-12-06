@@ -42,7 +42,7 @@ fn python_bytes(value: &[u8], out: &mut [u8]) -> Option<()> {
     bytes.next().is_none().then_some(())
 }
 
-fn master(value: &str) -> Result<LockedBytes> {
+pub(crate) fn master(value: &str) -> Result<LockedBytes> {
     if value.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n')) {
         return Err("主密钥输入必须为单行文本".into());
     }
@@ -97,13 +97,18 @@ impl Encoding {
     }
 }
 
-pub fn derive(
-    value: &str,
-    domain: &str,
-    salt: &str,
-    size: usize,
-    encoding: Encoding,
-) -> Result<String> {
+pub struct SecretResult {
+    pub bytes: LockedBytes,
+    pub encoding: Encoding,
+}
+
+impl SecretResult {
+    pub fn expose(&self) -> zeroize::Zeroizing<String> {
+        zeroize::Zeroizing::new(self.encoding.encode(&self.bytes))
+    }
+}
+
+pub fn hkdf_parameters(domain: &str, salt: &str, size: usize) -> Result<(String, Vec<u8>)> {
     if domain.is_empty() || domain.len() > 128 || domain.bytes().any(|b| b.is_ascii_control()) {
         return Err("域必须为 1–128 字节，且不能包含控制字符".into());
     }
@@ -122,37 +127,59 @@ pub fn derive(
     if !(1..=256).contains(&salt.len()) {
         return Err("Salt 必须为 1–256 字节".into());
     }
+    Ok((format!("AltasCI/HKDF/v1/domain/{domain}"), salt))
+}
+
+pub fn derive(
+    value: &str,
+    domain: &str,
+    salt: &str,
+    size: usize,
+    encoding: Encoding,
+) -> Result<SecretResult> {
+    let (info, salt) = hkdf_parameters(domain, salt, size)?;
     let key = master(value)?;
     let mut ctx = PkeyCtx::new_id(Id::HKDF)?;
     ctx.derive_init()?;
     ctx.set_hkdf_md(Md::sha256())?;
     ctx.set_hkdf_key(&key)?;
     ctx.set_hkdf_salt(&salt)?;
-    ctx.add_hkdf_info(format!("AltasCI/HKDF/v1/domain/{domain}").as_bytes())?;
+    ctx.add_hkdf_info(info.as_bytes())?;
     let mut out = LockedBytes::new(size)?;
     if ctx.derive(Some(&mut out))? != size {
         return Err("OpenSSL 返回长度异常".into());
     }
-    Ok(encoding.encode(&out))
+    Ok(SecretResult {
+        bytes: out,
+        encoding,
+    })
 }
 
 /// Exercise the full legacy protocol against a public known-answer vector before key entry.
+#[cfg(not(windows))]
 pub fn check_hkdf() -> Result<()> {
     let sample = derive(DEMO, "infra/altasci_db_core/admin", "", 32, Encoding::Hex)?;
-    if sample != "03e089608e52302c81987976849f30fe1a60bb874fe902ac318a04b1399e2665" {
+    if sample.expose().as_str()
+        != "03e089608e52302c81987976849f30fe1a60bb874fe902ac318a04b1399e2665"
+    {
         return Err("HKDF 协议自检失败".into());
     }
     Ok(())
 }
 
-pub fn password(pass: &str, salt_hex: &str) -> Result<String> {
-    if pass.is_empty() {
-        return Err("请输入主口令".into());
-    }
+pub fn password_salt(salt_hex: &str) -> Result<Vec<u8>> {
     let salt = hex::decode(salt_hex).map_err(|_| "请输入 16 字节 Salt 的 hex 编码")?;
     if salt.len() != 16 {
         return Err("Salt 需要 32 个 hex 字符".into());
     }
+    Ok(salt)
+}
+
+pub fn password(pass: &str, salt_hex: &str) -> Result<SecretResult> {
+    if pass.is_empty() {
+        return Err("请输入主口令".into());
+    }
+    let salt = password_salt(salt_hex)?;
     let mut key = LockedBytes::new(32)?;
     pkcs5::pbkdf2_hmac(
         pass.as_bytes(),
@@ -161,13 +188,19 @@ pub fn password(pass: &str, salt_hex: &str) -> Result<String> {
         MessageDigest::sha256(),
         &mut key,
     )?;
-    Ok(STANDARD.encode(&key[..]))
+    Ok(SecretResult {
+        bytes: key,
+        encoding: Encoding::Base64,
+    })
 }
 
-pub fn random(size: usize, enc: Encoding) -> Result<String> {
+pub fn random(size: usize, encoding: Encoding) -> Result<SecretResult> {
     let mut out = LockedBytes::new(size)?;
     rand_bytes(&mut out)?;
-    Ok(enc.encode(&out))
+    Ok(SecretResult {
+        bytes: out,
+        encoding,
+    })
 }
 
 pub fn digest(text: &str, sha512: bool) -> Result<String> {
@@ -232,16 +265,25 @@ mod tests {
             format!("b'{py}'"),
         ] {
             assert_eq!(
-                derive(&key, "infra/altasci_db_core/admin", "", 32, Encoding::Hex).unwrap(),
+                derive(&key, "infra/altasci_db_core/admin", "", 32, Encoding::Hex)
+                    .unwrap()
+                    .expose()
+                    .as_str(),
                 "03e089608e52302c81987976849f30fe1a60bb874fe902ac318a04b1399e2665"
             );
         }
         assert_eq!(
-            derive(DEMO, "storage/db-prod", "hex:00ff10", 16, Encoding::Base64).unwrap(),
+            derive(DEMO, "storage/db-prod", "hex:00ff10", 16, Encoding::Base64)
+                .unwrap()
+                .expose()
+                .as_str(),
             "TYGrOIGw9DfPWMlChK7I2Q=="
         );
         assert_eq!(
-            derive(DEMO, "storage/db-prod", "text:测试", 24, Encoding::Colon).unwrap(),
+            derive(DEMO, "storage/db-prod", "text:测试", 24, Encoding::Colon)
+                .unwrap()
+                .expose()
+                .as_str(),
             "10:5c:b7:39:ae:93:a6:26:7f:79:ca:86:7c:87:4c:46:f0:ae:4f:7c:ec:10:ea:b0"
         );
     }
@@ -263,7 +305,10 @@ mod tests {
     #[test]
     fn openssl_utilities() {
         assert_eq!(
-            password("fixture", "000102030405060708090a0b0c0d0e0f").unwrap(),
+            password("fixture", "000102030405060708090a0b0c0d0e0f")
+                .unwrap()
+                .expose()
+                .as_str(),
             "8v3Ke3GUJyCUP6BjbO+kEgrqfdXM41ReuV5BebtkSHA="
         );
         assert!(password("fixture", "abcd").is_err());
@@ -273,7 +318,7 @@ mod tests {
         );
         assert_eq!(
             STANDARD
-                .decode(random(32, Encoding::Base64).unwrap())
+                .decode(random(32, Encoding::Base64).unwrap().expose().as_str())
                 .unwrap()
                 .len(),
             32

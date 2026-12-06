@@ -1,6 +1,6 @@
 # AltasCI 密码学工具箱
 
-面向 Linux 和 Windows 的本地桌面应用。界面使用 CPUI，HKDF、PBKDF2、摘要、随机数与证书链验证均调用 OpenSSL。应用直接调用库 API，运行时无需执行 shell 命令。
+面向 Linux 和 Windows 的本地桌面应用。界面使用 CPUI。公开样例、摘要、证书链验证及 Linux 派生使用 OpenSSL。Windows 真实密钥模式使用 RustCrypto 的 HKDF、PBKDF2 和 Windows 系统随机数生成器。应用直接调用库 API，运行时无需执行 shell 命令。
 
 ## 构建与启动
 
@@ -50,14 +50,20 @@ cargo build --release --locked --target x86_64-pc-windows-gnu
 | 平台 | 受保护模式的条件 |
 | --- | --- |
 | Linux | 检查 /proc/swaps 无活动设备，禁用本进程转储，使用 mlock 锁住原始密钥缓冲区并标记 MADV_DONTDUMP。普通账户只需有足够的小额 memlock 配额，可用 ulimit -l 查看。 |
-| Windows | 使用 EnumPageFilesW 检查活动分页文件，并用 VirtualLock 锁住专用内存映射。锁页取决于当前进程工作集配额，无需 AWE 的“锁定内存页”特权。检查失败会在界面提示原因。 |
+| Windows x64 | 支持开启分页文件。输入区优先使用 AWE 物理页，账户未获授“锁定内存页”权利或 AWE 分配失败时自动尝试 VirtualLock。解码、派生结果缓冲区及专用计算栈使用 VirtualLock。锁页失败会显示错误，真实操作仅在所需锁页成功后执行。 |
 
-锁页覆盖应用直接管理的原始密钥及派生字节。CPUI 输入框、编码结果和 OpenSSL 内部工作区还会使用普通内存，因此两个平台的受保护模式都要求工作站在整个会话期间关闭磁盘换页；Windows 上仅锁住原始密钥不足以覆盖这些副本。变更系统换页配置应由工作站管理员完成。该保护也不涵盖休眠镜像、系统级转储、输入法、屏幕捕获或剪贴板历史。
+### Windows 开启分页文件时的操作
 
-主密钥和主口令默认掩码，提交后清空。切换工具会清除表单和结果。点击“复制结果”会把原文交给系统剪贴板。公开样例仅用于演示和验算。
+1. 在“子密钥派生”或“口令派生”中点击真实输入按钮。面板显示实际使用的 AWE 或 VirtualLock，以及输入字符数。两种路径均可在分页开启时使用。
+2. 点击屏幕字符键输入，可切换数字、小写、大写和符号。主密钥支持 Hex、带 0x 前缀的 Hex、冒号 Hex、Base64 和 Python bytes。口令可以逐字符输入；对于中文等非 ASCII 口令，勾选“按 UTF-8 的 Hex 输入”，例如“中”输入 `e4b8ad`。切换该选项会清空旧输入。
+3. 提交后输入区会被擦除；更改参数、切换工具或清除结果会释放旧结果。结果默认仅保留锁页中的原始字节。主动显示或复制时才编码成明文；之后桌面、辅助功能和系统剪贴板可能各自保留副本。
+
+Windows 的真实输入使用屏幕字符键，避免让普通文本框、粘贴或 IME 组合字符串持有完整主密钥。受保护的 HKDF 和 PBKDF2 在 128 KiB 的锁页计算栈上执行，临时栈在调用结束后擦除。“用于秘密密钥”使用 Windows CNG 直接写入锁页结果缓冲区。应用的防换页措施覆盖这些应用内工作区；休眠镜像、系统转储、屏幕捕获和显式导出另有各自的系统策略。
+
+普通 Windows 用户可使用 VirtualLock 路径。如工作站已授予 `SeLockMemoryPrivilege`，程序仅在申请 AWE 页期间临时启用当前线程的相应权限。运行 `cargo test --release --locked` 可核对 Windows 派生兼容性；在具备该权限的原生 Windows 主机上可另行执行 `cargo test --release --locked native_awe_mapping -- --ignored` 验证 AWE 分配、映射和释放。
 
 ## 第三方组件
 
 CPUI 使用 Apache-2.0。Windows 内嵌的 OpenSSL 源码版本见 Cargo.lock 中的 openssl-src。其余依赖通过 Cargo 获取，未将上游项目源码复制进本项目。CPUI 的版权声明和 Apache 许可文本位于 [licenses](licenses/)。
 
-发布二进制时，应随包提供针对实际构建目标的依赖许可文本与版权声明，并包含 Windows 静态链接的 OpenSSL 的声明。可用 cargo tree --locked --target 指定目标检查依赖闭包。上游资料见 [CPUI](https://github.com/DEEIX-AI/cpui)、[rust-openssl](https://github.com/sfackler/rust-openssl)、[OpenSSL](https://github.com/openssl/openssl) 和 [VirtualLock](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtuallock)。
+发布二进制时，应随包提供针对实际构建目标的依赖许可文本与版权声明，并包含 Windows 静态链接的 OpenSSL 的声明。可用 cargo tree --locked --target 指定目标检查依赖闭包。上游资料见 [CPUI](https://github.com/DEEIX-AI/cpui)、[rust-openssl](https://github.com/sfackler/rust-openssl)、[OpenSSL](https://github.com/openssl/openssl)、[AWE](https://learn.microsoft.com/en-us/windows/win32/memory/address-windowing-extensions) 和 [VirtualLock](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtuallock)。

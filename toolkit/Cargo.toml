@@ -1,6 +1,6 @@
 [package]
 name = "toolkit"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 publish = false
 description = "AltasCI desktop cryptography toolkit"
@@ -20,4 +20,16 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 openssl = { version = "0.10.82", features = ["vendored"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Memory", "Win32_System_ProcessStatus"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }
+corosensei = "0.3.4"
+hkdf = "0.12"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha2 = "0.10"

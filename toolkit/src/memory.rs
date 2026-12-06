@@ -49,7 +49,7 @@ impl Drop for LockedBytes {
 }
 
 #[cfg(target_os = "linux")]
-fn check_platform() -> Result<()> {
+pub fn check_platform() -> Result<()> {
     let swaps = std::fs::read_to_string("/proc/swaps")?;
     if swaps
         .lines()
@@ -66,35 +66,7 @@ fn check_platform() -> Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
-fn check_platform() -> Result<()> {
-    use std::ffi::c_void;
-    use windows_sys::Win32::System::ProcessStatus::{ENUM_PAGE_FILE_INFORMATION, EnumPageFilesW};
-    unsafe extern "system" fn found(
-        context: *mut c_void,
-        _: *mut ENUM_PAGE_FILE_INFORMATION,
-        _: *const u16,
-    ) -> i32 {
-        // EnumPageFilesW invokes the callback synchronously with our local flag.
-        unsafe {
-            *context.cast::<bool>() = true;
-        }
-        1
-    }
-    let mut active = false;
-    if unsafe { EnumPageFilesW(Some(found), (&raw mut active).cast()) } == 0 {
-        return Err(format!(
-            "无法检查 Windows 分页文件：{}",
-            std::io::Error::last_os_error()
-        )
-        .into());
-    }
-    if active {
-        return Err("检测到 Windows 分页文件。请在无活动分页文件的工作站输入秘密，以覆盖输入框及 OpenSSL 的临时副本。".into());
-    }
-    Ok(())
-}
-
+#[cfg(target_os = "linux")]
 pub fn protect_entry() -> Result<()> {
     if openssl::version::number() >> 28 != 3 {
         return Err("真实密钥模式需要 OpenSSL 3.x".into());

@@ -1,10 +1,11 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod crypto;
 mod memory;
+mod protected;
 
 use cpui::{App, Options, Ui};
 use crypto::{Encoding, Result};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, Default, Hash, PartialEq, Eq)]
 enum Page {
@@ -27,11 +28,7 @@ const PAGES: [(Page, &str, &str); 5] = [
         "文本摘要",
         "openssl dgst · 对输入的 UTF-8 原始字节计算摘要",
     ),
-    (
-        Page::Random,
-        "随机字节",
-        "openssl rand · 从 OpenSSL 随机数生成器获取数据",
-    ),
+    (Page::Random, "随机字节", "生成公开 Salt 或受保护的随机密钥"),
     (
         Page::Cert,
         "X.509 证书",
@@ -47,6 +44,7 @@ const ENCODINGS: [(Encoding, &str); 3] = [
 #[derive(Default)]
 struct Output {
     text: Zeroizing<String>,
+    secret: Option<crypto::SecretResult>,
     error: String,
     revealed: bool,
 }
@@ -61,38 +59,53 @@ impl Output {
             Err(e) => self.error = e.to_string(),
         }
     }
-    fn show(&mut self, ui: &mut Ui<'_>, private: bool, multiline: bool) {
+    fn set_secret(&mut self, result: Result<crypto::SecretResult>) {
+        self.clear();
+        match result {
+            Ok(secret) => self.secret = Some(secret),
+            Err(e) => self.error = e.to_string(),
+        }
+    }
+    fn show(&mut self, ui: &mut Ui<'_>, multiline: bool) {
         if !self.error.is_empty() {
             let danger = ui.theme().danger;
             ui.text(&self.error).text_color(danger);
         }
-        if self.text.is_empty() {
+        if self.text.is_empty() && self.secret.is_none() {
             return;
         }
         ui.separator();
         ui.row().gap(12).items_center().children(|ui| {
             ui.text("结果").font_medium();
-            if private {
+            if self.secret.is_some() {
                 ui.checkbox(&mut self.revealed, "显示结果");
             }
             if ui.button("复制结果").clicked() {
-                ui.copy_text(self.text.as_str());
+                if let Some(secret) = &self.secret {
+                    ui.copy_text(secret.expose().as_str());
+                } else {
+                    ui.copy_text(self.text.as_str());
+                }
             }
             if ui.button("清除结果").clicked() {
                 self.clear();
             }
         });
-        if self.text.is_empty() {
+        if self.text.is_empty() && self.secret.is_none() {
+            return;
+        }
+        if let Some(secret) = &self.secret {
+            if self.revealed {
+                ui.text_input(&mut secret.expose()).w_fill().read_only();
+            } else {
+                ui.text("结果已隐藏。显示或复制将把明文交给桌面或系统剪贴板。")
+                    .muted();
+            }
             return;
         }
         if multiline {
             ui.textarea(&mut self.text)
                 .multiline(10)
-                .w_fill()
-                .read_only();
-        } else if private && !self.revealed {
-            ui.text_input(&mut self.text)
-                .password()
                 .w_fill()
                 .read_only();
         } else {
@@ -103,8 +116,7 @@ impl Output {
 
 struct Workbench {
     page: Page,
-    protected: bool,
-    secret: Zeroizing<String>,
+    session: Option<protected::Session>,
     domain: String,
     salt: String,
     size: usize,
@@ -119,8 +131,7 @@ impl Default for Workbench {
     fn default() -> Self {
         Self {
             page: Page::Key,
-            protected: false,
-            secret: Default::default(),
+            session: None,
             domain: String::new(),
             salt: String::new(),
             size: 32,
@@ -134,43 +145,33 @@ impl Default for Workbench {
     }
 }
 impl Workbench {
-    fn check_protection(&mut self) -> Result<()> {
-        let result = memory::protect_entry();
-        if result.is_err() {
-            self.protected = false;
-            self.secret.zeroize();
-        }
-        result
-    }
     fn unlock(&mut self, ui: &mut Ui<'_>, label: &str) {
         if ui.button(label).clicked() {
-            let ready = self.check_protection().and_then(|()| {
-                if self.page == Page::Key {
-                    crypto::check_hkdf()?;
-                }
-                Ok(())
-            });
-            match ready {
-                Ok(()) => {
-                    self.protected = true;
+            match protected::Session::new(self.page == Page::Key) {
+                Ok(session) => {
+                    self.session = Some(session);
                     self.out.clear();
                 }
                 Err(e) => self.out.set(Err(e)),
             }
         }
     }
-    fn key(&mut self, ui: &mut Ui<'_>) {
-        if self.protected {
-            ui.text("主密钥 · 32 字节");
-            if ui
-                .text_input(&mut self.secret)
-                .password()
-                .placeholder("Hex、0x、冒号 Hex、Base64 或 Python bytes")
-                .w_fill()
-                .changed()
-            {
-                self.out.clear();
+    fn edit_secret(&mut self, ui: &mut Ui<'_>, key: bool) {
+        if let Some(session) = &mut self.session {
+            match session.edit(ui, key) {
+                Ok(true) => self.out.clear(),
+                Ok(false) => (),
+                Err(e) => {
+                    self.session = None;
+                    self.out.set(Err(e));
+                }
             }
+        }
+    }
+    fn key(&mut self, ui: &mut Ui<'_>) {
+        if self.session.is_some() {
+            ui.text("主密钥 · 32 字节");
+            self.edit_secret(ui, true);
         } else {
             ui.text("公开样例使用固定主密钥 00…1f。");
             self.unlock(ui, "输入真实主密钥");
@@ -195,7 +196,7 @@ impl Workbench {
         }
         self.output_options(ui);
         if ui
-            .button(if self.protected {
+            .button(if self.session.is_some() {
                 "派生子密钥"
             } else {
                 "派生样例子密钥"
@@ -203,16 +204,10 @@ impl Workbench {
             .primary()
             .clicked()
         {
-            let result = if self.protected {
-                self.check_protection().and_then(|()| {
-                    crypto::derive(
-                        &self.secret,
-                        &self.domain,
-                        &self.salt,
-                        self.size,
-                        self.encoding,
-                    )
-                })
+            let result = if let Some(session) = &mut self.session {
+                let result = session.derive(&self.domain, &self.salt, self.size, self.encoding);
+                session.clear();
+                result
             } else {
                 crypto::derive(
                     crypto::DEMO,
@@ -222,8 +217,7 @@ impl Workbench {
                     self.encoding,
                 )
             };
-            self.secret.zeroize();
-            self.out.set(result);
+            self.out.set_secret(result);
         }
     }
     fn output_options(&mut self, ui: &mut Ui<'_>) {
@@ -245,16 +239,9 @@ impl Workbench {
         });
     }
     fn password(&mut self, ui: &mut Ui<'_>) {
-        if self.protected {
+        if self.session.is_some() {
             ui.text("主口令");
-            if ui
-                .text_input(&mut self.secret)
-                .password()
-                .w_fill()
-                .changed()
-            {
-                self.out.clear();
-            }
+            self.edit_secret(ui, false);
         } else {
             ui.text("公开样例使用固定口令 fixture。");
             self.unlock(ui, "输入真实口令");
@@ -267,14 +254,14 @@ impl Workbench {
             if ui.button("生成 Salt").clicked() {
                 match crypto::random(16, Encoding::Hex) {
                     Ok(s) => {
-                        self.salt = s;
+                        self.salt = s.expose().as_str().to_owned();
                         self.out.clear();
                     }
                     Err(e) => self.out.set(Err(e)),
                 }
             }
             if ui
-                .button(if self.protected {
+                .button(if self.session.is_some() {
                     "派生口令"
                 } else {
                     "派生样例口令"
@@ -282,14 +269,14 @@ impl Workbench {
                 .primary()
                 .clicked()
             {
-                let result = if self.protected {
-                    self.check_protection()
-                        .and_then(|()| crypto::password(&self.secret, &self.salt))
+                let result = if let Some(session) = &mut self.session {
+                    let result = session.password(&self.salt);
+                    session.clear();
+                    result
                 } else {
                     crypto::password("fixture", &self.salt)
                 };
-                self.out.set(result);
-                self.secret.zeroize();
+                self.out.set_secret(result);
             }
         });
     }
@@ -330,6 +317,13 @@ impl Workbench {
 
 impl App for Workbench {
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        #[cfg(target_os = "linux")]
+        if self.session.is_some()
+            && let Err(error) = memory::check_platform()
+        {
+            self.session = None;
+            self.out.set(Err(error));
+        }
         ui.row().fill().children(|ui| {
             let before = self.page;
             ui.column()
@@ -389,32 +383,25 @@ impl App for Workbench {
                         }
                         Page::Random => {
                             self.output_options(ui);
-                            if !self.protected {
+                            if self.session.is_none() {
                                 self.unlock(ui, "用于秘密密钥");
                             }
-                            let label = if self.protected {
+                            let label = if self.session.is_some() {
                                 "生成随机密钥"
                             } else {
                                 "生成公开 Salt"
                             };
                             if ui.button(label).primary().clicked() {
-                                let ready = if self.protected {
-                                    self.check_protection()
-                                } else {
-                                    Ok(())
+                                let result = match &mut self.session {
+                                    Some(session) => session.random(self.size, self.encoding),
+                                    None => crypto::random(self.size, self.encoding),
                                 };
-                                self.out.set(
-                                    ready.and_then(|()| crypto::random(self.size, self.encoding)),
-                                );
+                                self.out.set_secret(result);
                             }
                         }
                         Page::Cert => self.certificate(ui),
                     });
-                    self.out.show(
-                        ui,
-                        matches!(page, Page::Key | Page::Password | Page::Random),
-                        page == Page::Cert && !self.verify,
-                    );
+                    self.out.show(ui, page == Page::Cert && !self.verify);
                 })
             });
         });
