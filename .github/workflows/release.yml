@@ -62,8 +62,42 @@ jobs:
           path: toolkit/dist/
           if-no-files-found: error
 
+  build-age-keygen:
+    if: github.event.deleted == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: toolkit/altasci-age-keygen
+        shell: bash
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Record tagged commit
+        id: source
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: '1.27.0'
+          cache: false
+      - name: Build and checksum all platforms
+        run: bash build-release.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: age-keygen-release
+          path: toolkit/altasci-age-keygen/dist/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: age-keygen-module-metadata
+          path: toolkit/altasci-age-keygen/module-metadata/
+          if-no-files-found: error
+
   publish:
-    needs: build
+    needs: [build, build-age-keygen]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -75,6 +109,12 @@ jobs:
           path: dist
           digest-mismatch: error
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: age-keygen-release
+          path: dist
+          digest-mismatch: error
+
       - name: Publish tagged binaries
         working-directory: dist
         shell: bash
@@ -83,8 +123,15 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
           EXPECTED_COMMIT: ${{ needs.build.outputs.commit }}
+          AGE_COMMIT: ${{ needs.build-age-keygen.outputs.commit }}
         run: |
-          assets=(toolkit-linux-x86_64 toolkit-windows-x86_64.exe toolkit-licenses.zip)
+          age_assets=(altasci-age-keygen-linux-amd64 altasci-age-keygen-linux-arm64 altasci-age-keygen-windows-amd64.exe altasci-age-keygen-windows-arm64.exe altasci-age-keygen-licenses.tar.gz)
+          assets=(toolkit-linux-x86_64 toolkit-windows-x86_64.exe toolkit-licenses.zip "${age_assets[@]}" SHA256SUMS)
+          if [[ "$AGE_COMMIT" != "$EXPECTED_COMMIT" ]]; then
+            echo "Builds did not use the same tagged commit" >&2
+            exit 1
+          fi
+          sha256sum -c SHA256SUMS
           for asset in "${assets[@]}"; do
             test -s "$asset"
           done
@@ -95,4 +142,6 @@ jobs:
             echo "Tag target changed after checkout" >&2
             exit 1
           fi
+          # The published manifest covers both toolkits, not just the age artifact.
+          sha256sum "${assets[@]:0:${#assets[@]}-1}" > SHA256SUMS
           gh release create --verify-tag --generate-notes --title "$TAG" -- "$TAG" "${assets[@]}"
