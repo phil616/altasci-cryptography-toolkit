@@ -32,3 +32,5 @@ Password derivation tool: [altasci-hkdf](./toolkit/altasci-hkdf.sh)
 
 security-editor for windows: [sec-editor](https://github.com/phil616/sec-editor)
 
+
+Deterministic post-quantum age key generation from a 24-word BIP-39 mnemonic: [altasci-age-keygen](./toolkit/altasci-age-keygen/README.md).
